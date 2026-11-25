@@ -1,6 +1,7 @@
 /*
  * Tu say nhua in 3D — Arduino Nano
- * MOSFET 24V/15A + PTC, AHT10 buong, PTC analog cat an toan,
+ * MOSFET D3 kich qua 2N2222: HIGH = bat PTC, LOW = tat.
+ * AHT10 buong, NTC A0 cat an toan, OLED I2C, rotary encoder.
  * OLED 0.96" I2C, rotary encoder.
  *
  * Thu vien Arduino IDE: U8g2 (olikraus)
@@ -14,12 +15,17 @@
 U8G2_SSD1306_128X64_NONAME_1_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
 
 enum MenuItem : uint8_t {
-  MENU_TARGET_T = 0,
+  MENU_MAT = 0,
+  MENU_TARGET_T,
   MENU_TARGET_RH,
   MENU_HOURS,
+  MENU_CUTOFF,
+  MENU_PULSE,
   MENU_RUN,
   MENU_COUNT
 };
+
+enum Material : uint8_t { MAT_PLA = 0, MAT_PETG, MAT_CUSTOM, MAT_COUNT };
 
 enum UiMode : uint8_t { MODE_HOME, MODE_MENU, MODE_EDIT };
 
@@ -28,6 +34,8 @@ struct Settings {
   float targetC;
   float targetRh;
   uint16_t hours;
+  float cutoffC;
+  uint8_t material;
 };
 
 const uint16_t SETTINGS_MAGIC = 0xDB01;
@@ -38,10 +46,23 @@ static UiMode uiMode = MODE_HOME;
 static uint8_t menuIndex = 0;
 
 static volatile int8_t encDelta = 0;
+static volatile int8_t encAccum = 0;
 static bool lastClk = HIGH;
-static bool lastSw = HIGH;
-static unsigned long swDownMs = 0;
-static bool swHandled = false;
+static bool btnClicked = false;
+static bool btnEdge = false;
+static unsigned long ignoreEncUntil = 0;
+static volatile uint8_t swIdle = HIGH;
+static volatile uint8_t swLevel = HIGH;
+static volatile uint8_t swRaw = HIGH;
+static volatile uint8_t swStable = HIGH;
+static volatile unsigned long swRawMs = 0;
+static volatile unsigned long swDownMs = 0;
+static volatile uint8_t swDown = 0;
+static volatile uint8_t swHoldSent = 0;
+static volatile uint8_t swHoldFlag = 0;
+static volatile uint8_t swClicks = 0;
+
+static void serviceButton();
 
 static float chamberC = NAN;
 static float chamberRh = NAN;
@@ -50,23 +71,33 @@ static bool ahtOk = false;
 static bool heaterOk = false;
 static bool heatOn = false;
 static bool running = false;
+static bool ptcPulse = false;
+static unsigned long ptcPulseStart = 0;
 static bool safetyTrip = false;
-static char statusMsg[22] = "SAN SANG";
+static char statusMsg[22] = "READY";
 
 static unsigned long runStartMs = 0;
 static unsigned long lastSenseMs = 0;
 static unsigned long lastDrawMs = 0;
 static unsigned long lastAhtOkMs = 0;
+static unsigned long lastInputMs = 0;
 static unsigned long bootMs = 0;
+static bool screenOff = false;
 static uint8_t ptcFailCount = 0;
 
 static void onEncClk() {
   bool clk = digitalRead(PIN_ENC_CLK);
   bool dt = digitalRead(PIN_ENC_DT);
-  if (clk == LOW && lastClk == HIGH) {
-    encDelta += (dt == HIGH) ? 1 : -1;
-  }
+  if (clk == lastClk) return;
+  encAccum += (clk == dt) ? -1 : 1;
   lastClk = clk;
+  if (encAccum >= 2) {
+    encDelta++;
+    encAccum = 0;
+  } else if (encAccum <= -2) {
+    encDelta--;
+    encAccum = 0;
+  }
 }
 
 static Settings defaultSettings() {
@@ -75,17 +106,47 @@ static Settings defaultSettings() {
   s.targetC = DEFAULT_TARGET_C;
   s.targetRh = DEFAULT_TARGET_RH;
   s.hours = DEFAULT_HOURS;
+  s.cutoffC = DEFAULT_CUTOFF_C;
+  s.material = MAT_PLA;
   return s;
+}
+
+static bool nearTemp(float a, float b) {
+  return a > b - 0.5f && a < b + 0.5f;
+}
+
+static void syncMaterialFromTemp() {
+  if (nearTemp(settings.targetC, PLA_TARGET_C)) settings.material = MAT_PLA;
+  else if (nearTemp(settings.targetC, PETG_TARGET_C)) settings.material = MAT_PETG;
+  else settings.material = MAT_CUSTOM;
+}
+
+static void applyMaterial(uint8_t mat) {
+  settings.material = mat;
+  if (mat == MAT_PLA) settings.targetC = PLA_TARGET_C;
+  else if (mat == MAT_PETG) settings.targetC = PETG_TARGET_C;
+}
+
+static const char *materialName(uint8_t mat) {
+  if (mat == MAT_PLA) return "PLA";
+  if (mat == MAT_PETG) return "PETG";
+  return "Cust";
 }
 
 static void loadSettings() {
   EEPROM.get(EEPROM_ADDR, settings);
-  if (settings.magic != SETTINGS_MAGIC ||
-      settings.targetC < TARGET_T_MIN || settings.targetC > TARGET_T_MAX ||
-      settings.targetRh < TARGET_RH_MIN || settings.targetRh > TARGET_RH_MAX ||
-      settings.hours < 1 || settings.hours > MAX_HOURS) {
+  bool coreOk = settings.magic == SETTINGS_MAGIC &&
+      settings.targetC >= TARGET_T_MIN && settings.targetC <= TARGET_T_MAX &&
+      settings.targetRh >= TARGET_RH_MIN && settings.targetRh <= TARGET_RH_MAX &&
+      settings.hours >= 1 && settings.hours <= MAX_HOURS;
+  if (!coreOk) {
     settings = defaultSettings();
+    return;
   }
+  if (!(settings.cutoffC >= CUTOFF_T_MIN && settings.cutoffC <= CUTOFF_T_MAX)) {
+    settings.cutoffC = DEFAULT_CUTOFF_C;
+  }
+  if (settings.material >= MAT_COUNT) syncMaterialFromTemp();
 }
 
 static void saveSettings() {
@@ -112,7 +173,8 @@ static bool aht10Read(float &tC, float &rh) {
   Wire.write(0x33);
   Wire.write(0x00);
   if (Wire.endTransmission() != 0) return false;
-  delay(80);
+  unsigned long waitStart = millis();
+  while (millis() - waitStart < 80) serviceButton();
 
   if (Wire.requestFrom((int)AHT10_ADDR, 6) != 6) return false;
   uint8_t d[6];
@@ -130,17 +192,17 @@ static bool aht10Read(float &tC, float &rh) {
 
 // Beta: R = R25 * exp(B*(1/T - 1/T0)), T Kelvin
 static float ptcResistanceOhm() {
-  int raw = analogRead(PIN_PTC_ADC);
+  int raw = analogRead(PIN_NTC_ADC);
   float v = raw * (VCC_ADC / 1023.0f);
   if (v < 0.05f) return 1e9f;
   if (v > VCC_ADC - 0.05f) return 0.1f;
-  return R_FIXED_OHM * v / (VCC_ADC - v);
+  return R_FIXED_OHM * (VCC_ADC - v) / v;
 }
 
 static float ptcTempC() {
   float r = ptcResistanceOhm();
   if (r < 50.0f || r > 2e6f) return NAN;
-  float invT = (1.0f / T0_KELVIN) + (log(r / PTC_R25_OHM) / PTC_BETA);
+  float invT = (1.0f / T0_KELVIN) + (log(r / NTC_R25_OHM) / NTC_BETA);
   return (1.0f / invT) - 273.15f;
 }
 
@@ -149,12 +211,41 @@ static void setHeater(bool on) {
   digitalWrite(PIN_MOSFET, on ? HIGH : LOW);
 }
 
+static unsigned int ptcPulseLeftSec() {
+  if (!ptcPulse) return 0;
+  unsigned long elapsed = millis() - ptcPulseStart;
+  if (elapsed >= PTC_AUTO_OFF_MS) return 0;
+  return (unsigned int)((PTC_AUTO_OFF_MS - elapsed) / 1000UL);
+}
+
+static void startOrResetPtcPulse() {
+  bool restart = ptcPulse;
+  if (running) running = false;
+  ptcPulse = true;
+  ptcPulseStart = millis();
+  setHeater(true);
+  strncpy(statusMsg, restart ? "PTC RST" : "PTC ON", sizeof(statusMsg));
+  statusMsg[sizeof(statusMsg) - 1] = '\0';
+  Serial.println(restart ? F("PTC timer reset") : F("PTC timer start"));
+}
+
+static void wakeScreen() {
+  lastInputMs = millis();
+  if (!screenOff) return;
+  screenOff = false;
+  u8g2.setPowerSave(0);
+  lastDrawMs = 0;
+}
+
 static void tripSafety(const char *msg) {
+  bool fresh = !safetyTrip;
   safetyTrip = true;
   running = false;
+  ptcPulse = false;
   setHeater(false);
   strncpy(statusMsg, msg, sizeof(statusMsg) - 1);
   statusMsg[sizeof(statusMsg) - 1] = '\0';
+  if (fresh) wakeScreen();
 }
 
 static void updateControl() {
@@ -168,34 +259,50 @@ static void updateControl() {
 
   bool warmed = (millis() - bootMs) > 2000;
   if (warmed && ptcFailCount >= 3) {
-    tripSafety("LOI CAM BIEN PTC");
+    tripSafety("NTC FAIL");
     return;
   }
   if (!heaterOk) {
+    ptcPulse = false;
     setHeater(false);
     return;
   }
-  if (heaterC >= HEATER_CUTOFF_C) {
-    tripSafety("CAT PTC NONG");
-    return;
-  }
-  if (safetyTrip && heaterC < HEATER_RECOVER_C && heaterOk) {
-    // Chi bo trip PTC khi nguoi dung bam Start lai; van giu cat cho den khi reset bang tay.
-  }
+  bool ptcHold = heaterC >= settings.cutoffC
+      || (!heatOn && heaterC > settings.cutoffC - CUTOFF_RECOVER_DROP);
 
   if (!ahtOk && (millis() - lastAhtOkMs) > SENSOR_FAIL_MS) {
-    tripSafety("LOI AHT10");
+    tripSafety("AHT10 FAIL");
     return;
   }
 
   if (ahtOk && chamberC >= CHAMBER_MAX_C) {
-    tripSafety("CAT BUONG NONG");
+    tripSafety("CHAMBER HOT");
+    return;
+  }
+
+  if (ptcPulse) {
+    unsigned long elapsed = millis() - ptcPulseStart;
+    if (elapsed >= PTC_AUTO_OFF_MS) {
+      ptcPulse = false;
+      setHeater(false);
+      strncpy(statusMsg, "PTC OFF", sizeof(statusMsg));
+      statusMsg[sizeof(statusMsg) - 1] = '\0';
+      Serial.println(F("PTC auto off"));
+      return;
+    }
+    if (ptcHold) {
+      setHeater(false);
+      strncpy(statusMsg, "COOL", sizeof(statusMsg));
+      return;
+    }
+    setHeater(true);
+    snprintf(statusMsg, sizeof(statusMsg), "PTC %us", ptcPulseLeftSec());
     return;
   }
 
   if (!running || safetyTrip) {
     setHeater(false);
-    if (!safetyTrip && !running) strncpy(statusMsg, "DUNG", sizeof(statusMsg));
+    if (!safetyTrip && !running) strncpy(statusMsg, "STOP", sizeof(statusMsg));
     return;
   }
 
@@ -203,7 +310,8 @@ static void updateControl() {
   if (millis() - runStartMs >= runMs) {
     running = false;
     setHeater(false);
-    strncpy(statusMsg, "XONG", sizeof(statusMsg));
+    strncpy(statusMsg, "DONE", sizeof(statusMsg));
+    wakeScreen();
     return;
   }
 
@@ -218,12 +326,10 @@ static void updateControl() {
     }
   }
 
-  if (heaterC > HEATER_RECOVER_C + 5.0f && heaterC > settings.targetC + 20.0f) {
-    needHeat = false;
-  }
+  if (ptcHold) needHeat = false;
 
   setHeater(needHeat);
-  strncpy(statusMsg, needHeat ? "DANG SAY" : "GIU NHIET", sizeof(statusMsg));
+  strncpy(statusMsg, ptcHold ? "COOL" : (needHeat ? "DRYING" : "HOLD"), sizeof(statusMsg));
 }
 
 static int8_t consumeEncoder() {
@@ -234,22 +340,57 @@ static int8_t consumeEncoder() {
   return d;
 }
 
-static bool consumeClick() {
-  bool sw = digitalRead(PIN_ENC_SW);
-  bool clicked = false;
-  if (lastSw == HIGH && sw == LOW) {
-    swDownMs = millis();
-    swHandled = false;
+ISR(TIMER2_COMPA_vect) {
+  uint8_t raw = (PIND & (1 << PD5)) ? HIGH : LOW;
+  unsigned long now = millis();
+  swLevel = raw;
+  if (raw != swRaw) {
+    swRaw = raw;
+    swRawMs = now;
+    return;
   }
-  if (lastSw == LOW && sw == HIGH && !swHandled) {
-    if (millis() - swDownMs < 800) clicked = true;
+  if (now - swRawMs < 20) return;
+  if (raw == swStable) {
+    if (swDown && !swHoldSent && now - swDownMs >= 1000) {
+      swHoldSent = 1;
+      swHoldFlag = 1;
+    }
+    return;
   }
-  if (sw == LOW && !swHandled && (millis() - swDownMs) > 1200) {
-    swHandled = true;
-    uiMode = MODE_HOME;
+  swStable = raw;
+  if (raw != swIdle) {
+    swDown = 1;
+    swHoldSent = 0;
+    swDownMs = swRawMs;
+    encDelta = 0;
+    encAccum = 0;
+  } else if (swDown) {
+    swDown = 0;
+    if (!swHoldSent) swClicks++;
   }
-  lastSw = sw;
-  return clicked;
+}
+
+static void serviceButton() {
+  uint8_t clicks;
+  uint8_t hold;
+  uint8_t down;
+  noInterrupts();
+  clicks = swClicks;
+  swClicks = 0;
+  hold = swHoldFlag;
+  swHoldFlag = 0;
+  down = swDown;
+  interrupts();
+  if (down) ignoreEncUntil = millis() + 300;
+  if (clicks) {
+    btnEdge = true;
+    ignoreEncUntil = millis() + 300;
+    if (!screenOff) btnClicked = true;
+  }
+  if (hold) {
+    btnEdge = true;
+    if (!screenOff) uiMode = MODE_HOME;
+  }
 }
 
 static void applyEncoder(int8_t d) {
@@ -267,10 +408,19 @@ static void applyEncoder(int8_t d) {
   }
 
   switch (menuIndex) {
+    case MENU_MAT: {
+      int8_t m = (settings.material == MAT_PETG) ? 1 : 0;
+      m += (d > 0 ? 1 : -1);
+      if (m < 0) m = 0;
+      if (m > 1) m = 1;
+      applyMaterial((uint8_t)m);
+      break;
+    }
     case MENU_TARGET_T:
       settings.targetC += (d > 0 ? 1.0f : -1.0f);
       if (settings.targetC < TARGET_T_MIN) settings.targetC = TARGET_T_MIN;
       if (settings.targetC > TARGET_T_MAX) settings.targetC = TARGET_T_MAX;
+      syncMaterialFromTemp();
       break;
     case MENU_TARGET_RH:
       settings.targetRh += (d > 0 ? 1.0f : -1.0f);
@@ -280,6 +430,11 @@ static void applyEncoder(int8_t d) {
     case MENU_HOURS:
       if (d > 0 && settings.hours < MAX_HOURS) settings.hours++;
       if (d < 0 && settings.hours > 1) settings.hours--;
+      break;
+    case MENU_CUTOFF:
+      settings.cutoffC += (d > 0 ? 1.0f : -1.0f);
+      if (settings.cutoffC < CUTOFF_T_MIN) settings.cutoffC = CUTOFF_T_MIN;
+      if (settings.cutoffC > CUTOFF_T_MAX) settings.cutoffC = CUTOFF_T_MAX;
       break;
     default:
       break;
@@ -292,18 +447,22 @@ static void applyClick() {
     return;
   }
   if (uiMode == MODE_MENU) {
-    if (menuIndex == MENU_RUN) {
+    if (menuIndex == MENU_PULSE) {
+      if (!safetyTrip) startOrResetPtcPulse();
+      uiMode = MODE_HOME;
+    } else if (menuIndex == MENU_RUN) {
+      ptcPulse = false;
       if (safetyTrip) {
         safetyTrip = false;
-        strncpy(statusMsg, "SAN SANG", sizeof(statusMsg));
+        strncpy(statusMsg, "READY", sizeof(statusMsg));
       }
       running = !running;
       if (running) {
         runStartMs = millis();
-        strncpy(statusMsg, "DANG SAY", sizeof(statusMsg));
+        strncpy(statusMsg, "DRYING", sizeof(statusMsg));
       } else {
         setHeater(false);
-        strncpy(statusMsg, "DUNG", sizeof(statusMsg));
+        strncpy(statusMsg, "STOP", sizeof(statusMsg));
       }
       uiMode = MODE_HOME;
     } else {
@@ -332,39 +491,66 @@ static void remainHms(char *buf, size_t n) {
 static void drawHome() {
   char line[24];
   char tbuf[8];
+  char n1[8];
+  char n2[8];
   u8g2.setFont(u8g2_font_6x12_tf);
-  u8g2.drawStr(0, 10, "TU SAY NHUA 3D");
+  u8g2.drawStr(0, 10, "FILAMENT DRYER");
 
-  if (ahtOk) snprintf(line, sizeof(line), "Buong %4.1fC  %4.1f%%", chamberC, chamberRh);
-  else snprintf(line, sizeof(line), "Buong ---  ---");
+  if (ahtOk) {
+    dtostrf(chamberC, 4, 1, n1);
+    dtostrf(chamberRh, 4, 1, n2);
+    snprintf(line, sizeof(line), "Box %sC %s%%", n1, n2);
+  } else {
+    snprintf(line, sizeof(line), "Box ---  ---");
+  }
   u8g2.drawStr(0, 24, line);
 
   if (heaterOk) dtostrf(heaterC, 4, 1, tbuf);
   else strncpy(tbuf, "---", sizeof(tbuf));
-  snprintf(line, sizeof(line), "PTC  %sC", tbuf);
+  dtostrf(settings.cutoffC, 3, 0, n1);
+  snprintf(line, sizeof(line), "PTC %s/%sC", tbuf, n1);
   u8g2.drawStr(0, 36, line);
 
   char rem[8];
   remainHms(rem, sizeof(rem));
-  snprintf(line, sizeof(line), "Dat %4.0fC %4.0f%% %s", settings.targetC, settings.targetRh, rem);
+  dtostrf(settings.targetC, 2, 0, n1);
+  dtostrf(settings.targetRh, 2, 0, n2);
+  snprintf(line, sizeof(line), "%-4s %sC %s%% %s", materialName(settings.material), n1, n2, rem);
   u8g2.drawStr(0, 48, line);
 
-  snprintf(line, sizeof(line), "%s %s", heatOn ? "HEAT" : "OFF ", statusMsg);
+  snprintf(line, sizeof(line), "%s %s%s", heatOn ? "HEAT" : "OFF ", statusMsg,
+           swLevel != swIdle ? " *" : "");
   u8g2.drawStr(0, 62, line);
 }
 
 static void drawMenu() {
   u8g2.setFont(u8g2_font_6x12_tf);
-  u8g2.drawStr(0, 10, uiMode == MODE_EDIT ? "CHINH GIA TRI" : "MENU  (giu = ve)");
+  u8g2.drawStr(0, 10, uiMode == MODE_EDIT ? "EDIT VALUE" : "MENU (hold=home)");
 
-  for (uint8_t i = 0; i < MENU_COUNT; i++) {
+  const uint8_t visible = 4;
+  uint8_t start = 0;
+  if (menuIndex >= visible) start = menuIndex - visible + 1;
+
+  for (uint8_t row = 0; row < visible; row++) {
+    uint8_t i = start + row;
     char line[24];
     const char *mark = (i == menuIndex) ? ">" : " ";
-    if (i == MENU_TARGET_T) snprintf(line, sizeof(line), "%s T  %4.0f C", mark, settings.targetC);
-    else if (i == MENU_TARGET_RH) snprintf(line, sizeof(line), "%s RH %4.0f %%", mark, settings.targetRh);
-    else if (i == MENU_HOURS) snprintf(line, sizeof(line), "%s t  %u h", mark, settings.hours);
-    else snprintf(line, sizeof(line), "%s %s", mark, running ? "Dang say -> Dung" : "Dung -> Start");
-    u8g2.drawStr(0, 24 + i * 11, line);
+    char nbuf[8];
+    if (i == MENU_MAT) snprintf(line, sizeof(line), "%s Mat %s", mark, materialName(settings.material));
+    else if (i == MENU_TARGET_T) {
+      dtostrf(settings.targetC, 4, 0, nbuf);
+      snprintf(line, sizeof(line), "%s Temp %s C", mark, nbuf);
+    } else if (i == MENU_TARGET_RH) {
+      dtostrf(settings.targetRh, 4, 0, nbuf);
+      snprintf(line, sizeof(line), "%s RH   %s %%", mark, nbuf);
+    } else if (i == MENU_HOURS) snprintf(line, sizeof(line), "%s Time %u h", mark, settings.hours);
+    else if (i == MENU_CUTOFF) {
+      dtostrf(settings.cutoffC, 4, 0, nbuf);
+      snprintf(line, sizeof(line), "%s NTC  %s C", mark, nbuf);
+    } else if (i == MENU_PULSE) {
+      snprintf(line, sizeof(line), "%s %s", mark, ptcPulse ? "Pulse reset" : "Pulse 5s");
+    } else snprintf(line, sizeof(line), "%s %s", mark, running ? "Drying -> Stop" : "Stop -> Start");
+    u8g2.drawStr(0, 24 + row * 11, line);
   }
 }
 
@@ -377,9 +563,11 @@ static void drawUi() {
 }
 
 void setup() {
+  Serial.begin(115200);
+  digitalWrite(PIN_MOSFET, LOW);
   pinMode(PIN_MOSFET, OUTPUT);
   digitalWrite(PIN_MOSFET, LOW);
-  pinMode(PIN_PTC_ADC, INPUT);
+  pinMode(PIN_NTC_ADC, INPUT);
   pinMode(PIN_ENC_CLK, INPUT_PULLUP);
   pinMode(PIN_ENC_DT, INPUT_PULLUP);
   pinMode(PIN_ENC_SW, INPUT_PULLUP);
@@ -394,22 +582,69 @@ void setup() {
   loadSettings();
 
   if (!aht10Init()) {
-    strncpy(statusMsg, "LOI AHT10", sizeof(statusMsg));
+    strncpy(statusMsg, "AHT10 FAIL", sizeof(statusMsg));
   }
   lastAhtOkMs = millis();
   bootMs = millis();
+  lastInputMs = millis();
+
+  delay(50);
+  uint8_t level = digitalRead(PIN_ENC_SW) ? HIGH : LOW;
+  noInterrupts();
+  swIdle = swLevel = swRaw = swStable = level;
+  swRawMs = swDownMs = millis();
+  swDown = 0;
+  swHoldSent = 0;
+  swHoldFlag = 0;
+  swClicks = 0;
+  TCCR2A = (1 << WGM21);
+  TCCR2B = (1 << CS22) | (1 << CS21) | (1 << CS20);
+  OCR2A = 78;
+  TCNT2 = 0;
+  TIFR2 = (1 << OCF2A);
+  TIMSK2 |= (1 << OCIE2A);
+  interrupts();
+  Serial.print(F("SW D5 idle="));
+  Serial.println(level);
+}
+
+static void applyInput(int8_t d, bool activity, bool clicked) {
+  if (d != 0 && (long)(millis() - ignoreEncUntil) < 0) d = 0;
+  if (screenOff) {
+    if (activity || clicked) wakeScreen();
+  } else {
+    if (activity || clicked) lastInputMs = millis();
+    applyEncoder(d);
+    if (clicked) applyClick();
+  }
 }
 
 void loop() {
-  applyEncoder(consumeEncoder());
-  if (consumeClick()) applyClick();
+  int8_t d = consumeEncoder();
+  serviceButton();
+  bool clicked = btnClicked;
+  bool activity = d != 0 || btnEdge;
+  btnClicked = false;
+  btnEdge = false;
+  applyInput(d, activity, clicked);
 
   unsigned long now = millis();
   if (now - lastSenseMs >= 400) {
     lastSenseMs = now;
     updateControl();
   }
-  if (now - lastDrawMs >= 200) {
+  if (btnClicked || btnEdge) {
+    bool lateClick = btnClicked;
+    bool lateEdge = btnEdge;
+    btnClicked = false;
+    btnEdge = false;
+    applyInput(0, lateEdge, lateClick);
+  }
+  if (!screenOff && now - lastInputMs >= SCREEN_IDLE_MS) {
+    screenOff = true;
+    u8g2.setPowerSave(1);
+  }
+  if (!screenOff && now - lastDrawMs >= 200) {
     lastDrawMs = now;
     drawUi();
   }
