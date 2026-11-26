@@ -1,10 +1,10 @@
 /*
- * Tu say nhua in 3D — Arduino Nano
- * MOSFET D3 kich qua 2N2222: HIGH = bat PTC, LOW = tat.
- * AHT10 buong, NTC A0 cat an toan, OLED I2C, rotary encoder.
- * OLED 0.96" I2C, rotary encoder.
+ * 3D-filament dryer — Arduino Nano
+ * D3 is active-high: HIGH turns the PTC on, LOW turns it off.
+ * AHT10 reads the chamber. The NTC on A0 is the heater safety sensor.
+ * 0.96" I2C OLED and a rotary encoder.
  *
- * Thu vien Arduino IDE: U8g2 (olikraus)
+ * Arduino IDE library: U8g2 by olikraus.
  */
 
 #include <Wire.h>
@@ -190,7 +190,7 @@ static bool aht10Read(float &tC, float &rh) {
   return (tC > -20 && tC < 120);
 }
 
-// Beta: R = R25 * exp(B*(1/T - 1/T0)), T Kelvin
+// Beta model: R = R25 * exp(B * (1/T - 1/T0)), T in kelvin.
 static float ptcResistanceOhm() {
   int raw = analogRead(PIN_NTC_ADC);
   float v = raw * (VCC_ADC / 1023.0f);
